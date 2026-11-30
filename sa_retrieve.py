@@ -59,10 +59,12 @@ def monopole_delta_E_error(params, observed_E, station_xyz, restrict_x=None, res
         A 1D array of shape (N_stations,) containing the observed electric field changes at each station for the stroke.
     station_xyz : array-like
         A 2D array of shape (3, N_stations) containing the x, y, and z coordinates of each station.
+    restrict_x, restrict_y, restrict_z : float, optional
+        Restrictions on the x, y, and z coordinates of the stroke.
 
     Returns
     -------
-    error : ndarray
+    error : np.ndarray
         A 1D array of shape (N_stations,) containing the error between the observed electric field changes and the predicted electric field changes for the given monopole parameters.
     """
     if restrict_x is not None:
@@ -264,7 +266,6 @@ def multi_monopole_retrieval_dask(all_monopoles, station_df, initial_guess_q=1, 
     """
     Retrieve the location and charge removed by multiple monopole discharge strokes.
 
-    
     Parameters
     ----------
     all_monopoles : np.ndarray
@@ -273,7 +274,9 @@ def multi_monopole_retrieval_dask(all_monopoles, station_df, initial_guess_q=1, 
         A DataFrame containing the station information, including 'x' and 'y' and 'z' columns for the station coordinates.
     initial_guess_q : float, optional
         An optional initial guess for the charge of each stroke. Default is 1.
-
+    chunk_size : int, optional
+            The number of strokes to process in each Dask chunk. Default is 50.
+    
     Returns
     -------
     retrieved_x : np.ndarray
@@ -303,6 +306,7 @@ def multi_monopole_retrieval_dask(all_monopoles, station_df, initial_guess_q=1, 
     retrieved_z = all_retrievals[:, 3]
     retrieved_q = all_retrievals[:, 0]
     return retrieved_x, retrieved_y, retrieved_z, retrieved_q
+
 
 def dipole_E_change(x, y, z, q, xi, yi, zi, dr):
     """
@@ -348,3 +352,121 @@ def dipole_E_change(x, y, z, q, xi, yi, zi, dr):
     k_const = 1/(4*np.pi*EPSILON_0)
     delta_E = k_const * ((2*p[2, :]/(r_mag**3)) - (6*dz)/(r_mag**5) * r_dot_p)
     return delta_E # V/m
+
+
+def dipole_delta_E_error(params, observed_E, station_xyz, restrict_x=None, restrict_y=None, restrict_z=None, restrict_drx=None, restrict_dry=None, restrict_drz=None):
+    """
+    Calculate the error between the observed electric field changes and the predicted electric field changes for a given set of dipole parameters.
+
+    Parameters
+    ----------
+    params : array-like
+        The dipole parameters (q, x, y, z, drx, dry, drz). Shape should be (7,).
+    observed_E : array-like
+        A 1D array of shape (N_stations,) containing the observed electric field changes at each station for the stroke.
+    station_xyz : array-like
+        A 2D array of shape (3, N_stations) containing the x, y, and z coordinates of each station.
+    restrict_x, restrict_y, restrict_z : float, optional
+        Restrictions on the x, y, and z coordinates of the stroke.
+    restrict_drx, restrict_dry, restrict_drz : float, optional
+        Restrictions on the x, y, and z components of the dipole moment.
+
+    Returns
+    -------
+    error : np.ndarray
+        A 1D array of shape (N_stations,) containing the error between the observed and predicted electric field changes at each station.
+    """
+    if restrict_x is not None:
+        x = restrict_x
+    else:
+        x = params[1]
+    if restrict_y is not None:
+        y = restrict_y
+    else:
+        y = params[2]
+    if restrict_z is not None:
+        z = restrict_z
+    else:
+        z = params[3]
+    if restrict_drx is not None:
+        drx = restrict_drx
+    else:
+        drx = params[4]
+    if restrict_dry is not None:
+        dry = restrict_dry
+    else:
+        dry = params[5]
+    if restrict_drz is not None:
+        drz = restrict_drz
+    else:
+        drz = params[6]
+    q = params[0]
+    predicted_E = dipole_E_change(x, y, z, q, station_xyz[0], station_xyz[1], station_xyz[2],
+                                  np.array([drx, dry, drz]))
+    return observed_E - np.reshape(predicted_E, observed_E.shape)
+
+
+def dipole_charge_retrieval(initial_guess_q, initial_guess_x, initial_guess_y, initial_guess_z,
+                            initial_guess_drx, initial_guess_dry, initial_guess_drz, stroke_obs, station_xyz,
+                            bounds=None, return_residual=False):
+    """
+    Retrieve the location, charge, and dipole moment of a dipole from observed electric field changes.
+
+    Parameters
+    ----------
+    initial_guess_q : float
+            An initial guess for the charge of the stroke.
+    initial_guess_x : float
+        An initial guess for the x coordinate of the stroke.
+    initial_guess_y : float
+        An initial guess for the y coordinate of the stroke.
+    initial_guess_z : float
+        An initial guess for the z coordinate of the stroke.
+    initial_guess_drx : float
+        An initial guess for the x component of the dipole moment.
+    initial_guess_dry : float
+        An initial guess for the y component of the dipole moment.
+    initial_guess_drz : float
+        An initial guess for the z component of the dipole moment.
+    stroke_obs : np.ndarray
+        A 1D array of shape (N_stations,) containing the observed electric field changes at each station for the stroke.
+    station_xyz : array-like
+        A 2D array of shape (3, N_stations) containing the x, y, and z coordinates of each station.
+    bounds : tuple, optional
+        A tuple of the form (lower_bounds, upper_bounds) where lower_bounds and upper_bounds are arrays of the same shape as the parameter vector.
+        Default is None (-inf to inf for x,y,q,drx,dry,drz; lowest station height to inf for z).
+    return_residual : bool, optional
+        If True, return the residuals of the least squares optimization. Default is False.
+    
+    Returns
+    -------
+    retrieved_opt : np.ndarray
+        A 1D array of shape (7,) containing the retrieved parameters (q, x, y, z, drx, dry, drz) of the stroke. Values will be NaN if the optimization fails.
+    residual : np.ndarray, optional
+        A 1D array of shape (N_stations,) containing the residuals of the least squares optimization. Only returned if return_residual is True.
+    """
+    if bounds is not None:
+        lower_bounds, upper_bounds = bounds
+    else:
+        #                 q         x        y        z                    drx      dry      drz
+        lower_bounds = [-np.inf, -np.inf, -np.inf, station_xyz[2].min(), -np.inf, -np.inf, -np.inf]
+        upper_bounds = [np.inf, np.inf, np.inf, np.inf, np.inf, np.inf, np.inf]
+    try:
+        retrieved_opt = least_squares(dipole_delta_E_error,
+                        x0=[initial_guess_q, initial_guess_x, initial_guess_y, initial_guess_z,
+                            initial_guess_drx, initial_guess_dry, initial_guess_drz],
+                        bounds=(lower_bounds, upper_bounds),
+                        args=(stroke_obs, station_xyz)).x
+    except ValueError as e:
+        print(f"Initial Guess: q={initial_guess_q}, x={initial_guess_x}, y={initial_guess_y}, z={initial_guess_z}, drx={initial_guess_drx}, dry={initial_guess_dry}, drz={initial_guess_drz}")
+        print(f"Observations: {stroke_obs}")
+        print(f"Error: {e}")
+        if return_residual:
+            #                  q       x       y       z       drx     dry     drz
+            return np.array([np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan]), np.array([np.nan]*len(stroke_obs))
+        return np.array([np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan])
+    if return_residual:
+        return retrieved_opt, dipole_delta_E_error(retrieved_opt, stroke_obs, station_xyz)
+    return retrieved_opt
+
+
