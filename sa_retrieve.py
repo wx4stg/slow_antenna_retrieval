@@ -462,3 +462,89 @@ def dipole_charge_retrieval(initial_guess_x, initial_guess_y, initial_guess_z,
     return retrieved_opt
 
 
+def dipole_retrieval_geographic(stroke_obs, station_df, bounds=None, return_residual=False):
+    """
+    Retrieve the location and dipole moment of a dipole discharge stroke using geographic coordinates.
+
+    Parameters
+    ----------
+    stroke_obs : np.ndarray
+        A 1D array of shape (N_stations,) containing the observed electric field changes at each station for the stroke.
+    station_df : pd.DataFrame
+        A DataFrame containing the station information, including 'lon', 'lat', and 'alt' columns for the station coordinates.
+    bounds : tuple, optional
+        A tuple of the form (lower_bounds, upper_bounds) where lower_bounds and upper_bounds are (6,) arrays of lon, lat, alt, px, py, pz.
+        Default is None (-inf to inf for lon, lat, px, py, pz; lowest station height to inf for alt). Specifying None for either the upper or lower bound for
+        a parameter will set that bound to its default. If any of the three geographic coordinates are bounded, bounds for the other two geographic coordinates
+        are required.
+    return_residual : bool, optional
+        If True, return the residuals of the least squares optimization. Default is False.
+
+    Returns
+    -------
+    retrieved_lon : float
+        The retrieved longitude of the stroke.
+    retrieved_lat : float
+        The retrieved latitude of the stroke.
+    retrieved_alt : float
+        The retrieved altitude of the stroke.
+    retrieved_p : np.ndarray
+        A 1D array of shape (3,) containing the retrieved dipole moment (px, py, pz) of the stroke.
+    residuals : np.ndarray, optional
+        A 1D array of shape (N_stations,) containing the residuals of the least squares optimization. Only returned if return_residual is True.
+    """
+    from pyxlma import coords
+    station_lon, station_lat, station_alt = station_df['lon'].values, station_df['lat'].values, station_df['alt'].values
+    tpcs = coords.TangentPlaneCartesianSystem(ctrLat=station_lat.mean(), ctrLon=station_lon.mean(), ctrAlt=station_alt.min())
+    geosys = coords.GeographicSystem()
+    station_ECEF = geosys.toECEF(station_lon, station_lat, station_alt)
+    station_xyz = np.array(tpcs.fromECEF(*station_ECEF))
+    bounds_xyzp = None
+    p_bounds = np.array([[-np.inf, np.inf]] * 3)
+    station_largest_ob_idx = np.argmax(np.abs(stroke_obs))
+    initial_guess = np.array([*station_xyz[:, station_largest_ob_idx], 0, 0, 1.0]) + [0, 0, 1000, 0, 0, 0] # initial guess 1km above the station with the largest observation, 1 C m
+    initial_guess_z = initial_guess[2] + np.array([0, 2000, 5000, 8000, 11000])
+    if bounds is not None:
+        lower_bounds, upper_bounds = bounds
+        lon_bounds = (lower_bounds[0], upper_bounds[0])
+        lat_bounds = (lower_bounds[1], upper_bounds[1])
+        alt_bounds = (lower_bounds[2], upper_bounds[2])
+        px_bounds = (lower_bounds[3], upper_bounds[3]) if lower_bounds[3] is not None and upper_bounds[3] is not None else (-np.inf, np.inf)
+        py_bounds = (lower_bounds[4], upper_bounds[4]) if lower_bounds[4] is not None and upper_bounds[4] is not None else (-np.inf, np.inf)
+        pz_bounds = (lower_bounds[5], upper_bounds[5]) if lower_bounds[5] is not None and upper_bounds[5] is not None else (-np.inf, np.inf)
+        if np.any(np.array([lon_bounds, lat_bounds, alt_bounds]) == None):
+            x_bounds = (-np.inf, np.inf)
+            y_bounds = (-np.inf, np.inf)
+            z_bounds = (station_xyz[2].min(), np.inf)
+        else:
+            corners_lla = np.meshgrid([lon_bounds[0], lon_bounds[1]], [lat_bounds[0], lat_bounds[1]], [alt_bounds[0], alt_bounds[1]], indexing='ij')
+            corners_lla = np.array(corners_lla).reshape(3, -1)
+            corners_ecef = geosys.toECEF(*corners_lla)
+            corners_xyz = np.array(tpcs.fromECEF(*corners_ecef))
+            x_bounds = (corners_xyz[0].min(), corners_xyz[0].max())
+            y_bounds = (corners_xyz[1].min(), corners_xyz[1].max())
+            z_bounds = (corners_xyz[2].min(), corners_xyz[2].max())
+            initial_guess[:3] = corners_xyz.mean(axis=1) # center of the bounding box
+            initial_guess_z = np.linspace(*z_bounds, 7)[1:-1]
+        p_bounds = np.array([px_bounds, py_bounds, pz_bounds], dtype=float)
+        p_bounds_finite = np.all(np.isfinite(p_bounds), axis=1)
+        initial_guess[3:][p_bounds_finite] = p_bounds[p_bounds_finite].mean(axis=1)
+        bounds_xyzp = np.array([x_bounds, y_bounds, z_bounds, px_bounds, py_bounds, pz_bounds], dtype=float)
+        bounds_equal = bounds_xyzp[:, 0] == bounds_xyzp[:, 1]
+        bounds_xyzp[bounds_equal] += [-0.5e-3, 0.5e-3]
+        p_bounds = bounds_xyzp[3:]
+        bounds_xyzp = tuple(bounds_xyzp.T)
+    retrieved_opt, residuals = np.full(6, np.nan), np.full(len(stroke_obs), np.nan)
+    for initial_z in np.unique(initial_guess_z):
+        initial_xyz = [*initial_guess[:2], initial_z]
+        bounds_pinned = tuple(np.concatenate([[[c - 0.5e-3, c + 0.5e-3] for c in initial_xyz], p_bounds]).T)
+        initial_p = dipole_charge_retrieval(*initial_xyz, *initial_guess[3:], stroke_obs, station_xyz, bounds=bounds_pinned)[3:6]
+        start_opt, start_residuals = dipole_charge_retrieval(*initial_xyz, *initial_p, stroke_obs, station_xyz, bounds=bounds_xyzp, return_residual=True)
+        if not np.all(np.isfinite(residuals)) or np.sum(start_residuals**2) < np.sum(residuals**2):
+            retrieved_opt, residuals = start_opt, start_residuals
+    retrieved_xyz = retrieved_opt[0:3]
+    retrieved_p = retrieved_opt[3:6]
+    retrieved_lon, retrieved_lat, retrieved_alt = geosys.fromECEF(*tpcs.toECEF(retrieved_xyz[0], retrieved_xyz[1], retrieved_xyz[2]))
+    if return_residual:
+        return retrieved_lon, retrieved_lat, retrieved_alt, retrieved_p, residuals
+    return retrieved_lon, retrieved_lat, retrieved_alt, retrieved_p
